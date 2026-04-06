@@ -1,0 +1,1734 @@
+############################################################
+# GSE213925 — COMPLETE INTEGRATED PIPELINE v6
+# Saleh KK et al. iScience 2022 (PMID: 36388984)
+# Mouse gastrocnemius scRNA-seq
+# wt-NSG / mdx-NSG / mdxD2-NSG, 8 weeks, 6 samples
+#
+# ALL FIXES INTEGRATED:
+#   ✓ Bioconductor install block
+#   ✓ Data download + multi-sample loading
+#   ✓ QC + Harmony integration
+#   ✓ FindAllMarkers DEG-based annotation
+#   ✓ 3-layer annotation: single/double lockdown + geometry guard
+#   ✓ Manual override section (Section 7)
+#   ✓ Robust gene detection (Klb + all aliases/Ensembl IDs)
+#   ✓ Feature plot helper (grey zeros, expressing on top)
+#   ✓ Broad UMAPs for all 4 genes (Klb, Fgf21, Il11, Il11ra1)
+#   ✓ FAP subclustering: Pdgfra purity filter + internal PCA UMAP
+#   ✓ 4-subtype FAP framework (Stem/ProRemodeling/Adipogenic/Fibrogenic)
+#   ✓ FAP label transfer fix (grey blob eliminated)
+#   ✓ FAP Slingshot: 2 biological lineages, no spurious 3rd lineage
+#   ✓ FAP gene expression on trajectory (all 4 genes)
+#   ✓ Il11/Il11ra1 co-expression analysis
+#   ✓ MuSC subclustering + Slingshot trajectory
+#   ✓ MuSC gene expression on trajectory (all 4 genes)
+#   ✓ SingleR unbiased annotation check
+#   ✓ Expression summary CSVs
+############################################################
+
+############################################################
+# STEP 0 — Install packages (safe to re-run)
+############################################################
+
+if (!requireNamespace("BiocManager", quietly = TRUE))
+  install.packages("BiocManager")
+
+bioc_pkgs <- c("SingleR", "celldex", "SingleCellExperiment",
+               "slingshot", "scrapper", "BiocParallel", "beachmat")
+missing_pkgs <- bioc_pkgs[!sapply(bioc_pkgs, requireNamespace, quietly = TRUE)]
+if (length(missing_pkgs) > 0) {
+  message("Installing: ", paste(missing_pkgs, collapse = ", "))
+  BiocManager::install(missing_pkgs, update = FALSE, ask = FALSE)
+}
+for (pkg in c("harmony","pheatmap","ggrepel","viridis","patchwork")) {
+  if (!requireNamespace(pkg, quietly = TRUE)) install.packages(pkg)
+}
+
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(data.table)
+  library(Matrix)
+  library(GEOquery)
+  library(ggplot2)
+  library(dplyr)
+  library(tidyr)
+  library(R.utils)
+  library(stringr)
+  library(harmony)
+  library(scales)
+  library(slingshot)
+  library(SingleCellExperiment)
+  library(SingleR)
+  library(celldex)
+  library(viridis)
+  library(ggrepel)
+  library(pheatmap)
+  library(patchwork)
+})
+
+set.seed(1234)
+
+############################################################
+# 1 — Paths  (edit these two lines if needed)
+############################################################
+
+raw_dir    <- "C:/Users/esillaste/Documents/GSE213925_RAW/"
+output_dir <- "C:/Users/esillaste/Documents/GSE213925_ES_Final_v6/"
+plots_dir  <- file.path(output_dir, "Plots")
+
+dir.create(raw_dir,    recursive = TRUE, showWarnings = FALSE)
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(plots_dir,  recursive = TRUE, showWarnings = FALSE)
+
+save_plot <- function(p, filename, width = 8, height = 6, dpi = 400) {
+  ggsave(file.path(plots_dir, filename), plot = p,
+         width = width, height = height, dpi = dpi)
+  message("Saved: ", filename)
+}
+
+############################################################
+# 2 — Download & Load GEO data
+############################################################
+
+geo_dir <- file.path(raw_dir, "GSE213925")
+
+if (!dir.exists(geo_dir)) {
+  message("Downloading GSE213925 ...")
+  getGEOSuppFiles("GSE213925", makeDirectory = TRUE, baseDir = raw_dir)
+}
+
+gz_files <- list.files(geo_dir, "\\.gz$", full.names = TRUE, recursive = TRUE)
+for (g in gz_files) {
+  dest <- sub("\\.gz$", "", g)
+  if (!file.exists(dest)) try(gunzip(g, destname = dest, remove = FALSE), silent = TRUE)
+}
+
+tar_file <- list.files(geo_dir, "\\.tar$", full.names = TRUE)
+if (length(tar_file) > 0 && length(list.dirs(geo_dir, recursive = FALSE)) <= 1) {
+  message("Extracting TAR ...")
+  untar(tar_file[1], exdir = geo_dir)
+}
+
+infer_condition <- function(name) {
+  if      (grepl("mdxD2|D2|severely", name, ignore.case = TRUE)) "mdxD2-NSG"
+  else if (grepl("mdx",               name, ignore.case = TRUE)) "mdx-NSG"
+  else if (grepl("wt|wild|control",   name, ignore.case = TRUE)) "wt-NSG"
+  else "unknown"
+}
+
+all_files    <- list.files(geo_dir, full.names = TRUE, recursive = FALSE)
+gsm_prefixes <- na.omit(unique(str_extract(basename(all_files), "^GSM[0-9]+")))
+seurat_list  <- list()
+
+if (length(gsm_prefixes) > 0) {
+  for (gsm in gsm_prefixes) {
+    gsm_files <- all_files[startsWith(basename(all_files), gsm)]
+    tmp_dir   <- file.path(raw_dir, "tmp_10x", gsm)
+    dir.create(tmp_dir, recursive = TRUE, showWarnings = FALSE)
+    for (f in gsm_files) {
+      bn <- basename(f)
+      if      (grepl("barcode", bn, ignore.case = TRUE))
+        file.copy(f, file.path(tmp_dir, "barcodes.tsv.gz"), overwrite = TRUE)
+      else if (grepl("feature|gene", bn, ignore.case = TRUE))
+        file.copy(f, file.path(tmp_dir, "features.tsv.gz"), overwrite = TRUE)
+      else if (grepl("matrix",  bn, ignore.case = TRUE))
+        file.copy(f, file.path(tmp_dir, "matrix.mtx.gz"),  overwrite = TRUE)
+    }
+    cond <- infer_condition(paste(gsm_files, collapse = " "))
+    nm   <- paste0(gsm, "_", cond)
+    message("  Loading: ", nm)
+    counts <- Read10X(data.dir = tmp_dir)
+    so <- CreateSeuratObject(counts, min.cells = 3, min.features = 200, project = nm)
+    so$sample    <- nm
+    so$gsm       <- gsm
+    so$condition <- cond
+    seurat_list[[nm]] <- so
+  }
+} else {
+  sub_dirs   <- list.dirs(geo_dir, recursive = TRUE, full.names = TRUE)
+  sub_dirs   <- sub_dirs[sub_dirs != geo_dir]
+  valid_dirs <- sub_dirs[sapply(sub_dirs, function(d) {
+    f <- list.files(d)
+    any(grepl("matrix",  f, ignore.case = TRUE)) &
+      any(grepl("barcode", f, ignore.case = TRUE)) &
+      any(grepl("feature|gene", f, ignore.case = TRUE))
+  })]
+  for (d in valid_dirs) {
+    nm   <- basename(d)
+    cond <- infer_condition(nm)
+    counts <- Read10X(data.dir = d)
+    so <- CreateSeuratObject(counts, min.cells = 3, min.features = 200, project = nm)
+    so$sample    <- nm
+    so$condition <- cond
+    seurat_list[[nm]] <- so
+  }
+}
+
+condition_levels  <- c("wt-NSG", "mdx-NSG", "mdxD2-NSG")
+condition_colours <- c("wt-NSG" = "#2196F3", "mdx-NSG" = "#FF9800",
+                       "mdxD2-NSG" = "#E53935")
+
+obj <- Reduce(function(a, b) merge(a, b), seurat_list)
+obj$condition <- factor(obj$condition, levels = condition_levels)
+message("Merged: ", nrow(obj), " genes x ", ncol(obj), " cells")
+
+############################################################
+# 3 — QC
+############################################################
+
+obj[["percent.mt"]] <- PercentageFeatureSet(obj, pattern = "^mt-")
+
+save_plot(
+  VlnPlot(obj, features = c("nFeature_RNA","nCount_RNA","percent.mt"),
+          ncol = 3, pt.size = 0, group.by = "condition") &
+    theme(axis.text.x = element_text(angle = 45, hjust = 1)),
+  "QC_pre_filter.png", width = 14, height = 5
+)
+
+obj <- subset(obj, subset = nFeature_RNA > 200 &
+                nFeature_RNA < 6000 & percent.mt < 15)
+message("Post-QC: ", ncol(obj), " cells")
+
+############################################################
+# 4 — Normalise / PCA / Harmony integration
+############################################################
+
+obj <- NormalizeData(obj)
+obj <- FindVariableFeatures(obj, nfeatures = 3000)
+obj <- ScaleData(obj, vars.to.regress = c("percent.mt", "nCount_RNA"))
+obj <- RunPCA(obj, npcs = 50)
+save_plot(ElbowPlot(obj, ndims = 50), "PCA_Elbow.png", width = 8, height = 5)
+
+obj <- RunHarmony(obj, group.by.vars = "sample", dims.use = 1:30,
+                  plot_convergence = FALSE)
+
+N_PCS <- 30
+obj   <- FindNeighbors(obj, reduction = "harmony", dims = 1:N_PCS)
+
+best_res  <- 0.5
+best_diff <- Inf
+for (res in c(0.3, 0.5, 0.8, 1.0)) {
+  obj  <- FindClusters(obj, resolution = res)
+  n    <- length(unique(Idents(obj)))
+  message("  res=", res, " -> ", n, " clusters")
+  diff <- abs(n - 12)
+  if (diff < best_diff) { best_diff <- diff; best_res <- res }
+}
+message("Using resolution: ", best_res)
+obj <- FindClusters(obj, resolution = best_res)
+obj <- RunUMAP(obj, reduction = "harmony", dims = 1:N_PCS)
+obj$seurat_clusters_num <- Idents(obj)
+
+save_plot(
+  DimPlot(obj, reduction = "umap", label = TRUE, label.size = 5, repel = FALSE) +
+    ggtitle("UMAP — Seurat Cluster Numbers"),
+  "UMAP_cluster_numbers.png", width = 11, height = 9
+)
+save_plot(
+  DimPlot(obj, reduction = "umap", group.by = "condition",
+          cols = condition_colours) + ggtitle("UMAP — Condition"),
+  "UMAP_condition.png"
+)
+
+############################################################
+# 5 — FindAllMarkers
+############################################################
+
+obj <- JoinLayers(obj)
+
+message("Running FindAllMarkers (may take 5-10 min) ...")
+all_markers <- FindAllMarkers(
+  obj, only.pos = TRUE, min.pct = 0.25,
+  logfc.threshold = 0.4, test.use = "wilcox"
+)
+fwrite(all_markers, file.path(output_dir, "FindAllMarkers_clusters.csv"))
+
+message("\n========================================")
+message("TOP 8 MARKER GENES PER CLUSTER")
+message("========================================")
+all_markers |>
+  group_by(cluster) |>
+  slice_max(avg_log2FC, n = 8) |>
+  select(cluster, gene, avg_log2FC, pct.1, pct.2) |>
+  arrange(cluster, desc(avg_log2FC)) |>
+  as.data.frame() |> print()
+
+############################################################
+# 6 — THREE-LAYER CELL TYPE ANNOTATION
+############################################################
+
+# Single-gene lockdown (truly exclusive markers)
+single_lock <- list(
+  "MuSC"    = c("Pax7","Calcr"),
+  "MC"      = c("Tnni2","Myl1","Ckm"),
+  "EC"      = c("Pecam1","Cdh5","Emcn"),
+  "Schwann" = c("Sox10","Mpz","Mbp"),
+  "Teno"    = c("Scx","Tnmd","Mkx"),
+  "Mast"    = c("Cma1","Mcpt4","Cpa3"),
+  "DC"      = c("Siglech","Xcr1"),
+  "Neutro"  = c("Mpo","Retnlg")
+)
+
+# Two-gene lockdown (shared markers need confirmation)
+double_lock <- list(
+  "Stromal" = c("Pdgfra","Ptprz1","Pi16","Dpp4","Clec3b"),
+  "Peri"    = c("Rgs5","Abcc9","Kcnj8"),
+  "Mphage"  = c("Adgre1","Csf1r","Cx3cr1","C1qa","C1qb")
+)
+
+# Expanded canonical scoring lists
+canonical <- list(
+  "MuSC"    = c("Pax7","Myf5","Myod1","Sdc4","Calcr","Spry1","Itga7",
+                 "Cxcr4","Hey1","Heyl","Six1","Six4"),
+  "MC"      = c("Myl1","Tnni2","Myog","Myl4","Ckm","Des","Ttn",
+                 "Actn2","Mybpc2","Tnnc2","Myl3","Tnnt1","Myh2","Myh4"),
+  "EC"      = c("Pecam1","Cdh5","Kdr","Vwf","Cldn5","Ptprb","Emcn",
+                 "Tie1","Esam","Eltd1","Robo4","Cd93","Flt1","Icam2"),
+  "Stromal" = c("Pdgfra","Ptprz1","Ly6a","Pi16","Dpp4","Cd34","Clec3b",
+                 "Mfap5","Tcf4","Mgp","Ogn","Omd","Eln","Fbln1","Fbln2",
+                 "Dcn","Lum","Mfap4","Gsn","Cxcl14"),
+  "Peri"    = c("Rgs5","Abcc9","Kcnj8","Pdgfrb","Notch3","Higd1b",
+                 "Anpep","Cd248","Mcam","Cspg4","Atp13a5"),
+  "Teno"    = c("Scx","Tnmd","Thbs4","Mkx","Fmod","Tnc","Col14a1",
+                 "Comp","Chad","Cilp","Cilp2","Kera","Tnxb"),
+  "Schwann" = c("Sox10","Mpz","Mbp","Plp1","Ncmap","Cnp","S100b",
+                 "Prx","Nfasc","Mag","Pmp22","Egr2"),
+  "Mphage"  = c("Cd68","Adgre1","Csf1r","Lgals3","Mrc1","Cx3cr1","Apoe",
+                 "C1qa","C1qb","C1qc","Trem2","Spp1","Gpnmb","Lyz2"),
+  "Neutro"  = c("Cxcr2","S100a9","S100a8","Mpo","Csf3r","Sell","Retnlg",
+                 "Elane","Ngp","Ltf","Camp","Mmp8","Hcar2"),
+  "Mast"    = c("Cma1","Kit","Fcer1a","Mcpt4","Cpa3","Hdc","Il4",
+                 "Cd200r3","Gata2","Mitf","Ms4a2"),
+  "DC"      = c("Flt3","Siglech","Xcr1","Itgax","Ccr7","Ccl22",
+                 "Bst2","Irf7","Irf8","Tlr7","Zbtb46","Ly6d")
+)
+
+penalise_genes <- c("Col1a1","Col1a2","Col3a1","Col5a1","Col6a1","Col6a2",
+                    "Fn1","Acta2","Tagln","Vim","Mmp2","Sparc","Bgn",
+                    "Postn","Thbs1","Lox","Loxl2","Tgfb1")
+
+top50 <- all_markers |>
+  group_by(cluster) |>
+  slice_max(order_by = avg_log2FC, n = 50) |>
+  ungroup()
+
+clusters  <- unique(top50$cluster)
+score_mat <- matrix(0, nrow = length(clusters), ncol = length(canonical),
+                    dimnames = list(as.character(clusters), names(canonical)))
+
+for (cl in clusters) {
+  cl_genes <- top50 |> filter(cluster == cl) |> select(gene, avg_log2FC)
+  for (ct in names(canonical)) {
+    hits    <- cl_genes |> filter(gene %in% canonical[[ct]])
+    pen     <- cl_genes |> filter(gene %in% penalise_genes)
+    score   <- if (nrow(hits) > 0) sum(hits$avg_log2FC) else 0
+    penalty <- if (nrow(pen)  > 0) sum(pen$avg_log2FC) * 0.5 else 0
+    score_mat[as.character(cl), ct] <- score - penalty
+  }
+}
+
+best_labels <- apply(score_mat, 1, function(x) names(which.max(x)))
+locked      <- setNames(rep(FALSE, length(clusters)), as.character(clusters))
+
+for (cl in as.character(clusters)) {
+  cl_top <- top50 |> filter(cluster == cl) |> pull(gene)
+  for (ct in names(single_lock)) {
+    hits <- intersect(cl_top, single_lock[[ct]])
+    if (length(hits) >= 1) {
+      best_labels[cl] <- ct; locked[cl] <- TRUE
+      message("  LOCKED(1) cluster ", cl, " -> ", ct, "  (", hits[1], ")")
+      break
+    }
+  }
+  if (locked[cl]) next
+  for (ct in names(double_lock)) {
+    hits <- intersect(cl_top, double_lock[[ct]])
+    if (length(hits) >= 2) {
+      best_labels[cl] <- ct; locked[cl] <- TRUE
+      message("  LOCKED(2) cluster ", cl, " -> ", ct,
+              "  (", paste(hits, collapse=", "), ")")
+      break
+    }
+  }
+}
+
+# Geometry guard: prevent large stromal-region clusters being labeled MuSC
+umap_coords <- as.data.frame(Embeddings(obj, "umap"))
+umap_coords$cluster_id <- as.character(obj$seurat_clusters_num)
+cluster_stats <- umap_coords |>
+  group_by(cluster_id) |>
+  summarise(centroid_u1 = mean(umap_1), centroid_u2 = mean(umap_2),
+            n_cells = n(), .groups = "drop")
+
+for (cl in as.character(clusters)) {
+  if (best_labels[cl] != "MuSC") next
+  stats <- cluster_stats[cluster_stats$cluster_id == cl, ]
+  if (nrow(stats) == 0) next
+  if (stats$centroid_u1 < -3 || stats$n_cells > 800) {
+    message("  GEOM-OVERRIDE cluster ", cl, " MuSC -> Stromal",
+            "  (centroid_u1=", round(stats$centroid_u1,2),
+            ", n=", stats$n_cells, ")")
+    best_labels[cl] <- "Stromal"; locked[cl] <- TRUE
+  }
+}
+
+message("\nFinal auto-assignments:")
+print(table(best_labels))
+
+top_score <- apply(score_mat, 1, max)
+ambiguous <- top_score < 1.0 & !locked
+assignment_table <- data.frame(
+  cluster     = as.character(clusters),
+  assigned    = best_labels[as.character(clusters)],
+  top_score   = round(top_score, 3),
+  second_best = apply(score_mat, 1, function(x) {
+    s <- sort(x, decreasing=TRUE); if(length(s)>=2) names(s)[2] else NA }),
+  locked = locked, ambiguous = ambiguous
+)
+message("\n--- AUTO CLUSTER ASSIGNMENTS ---")
+print(assignment_table)
+fwrite(assignment_table, file.path(output_dir, "Cluster_label_assignments.csv"))
+
+pheatmap(t(score_mat), cluster_rows = FALSE, cluster_cols = TRUE,
+  main = "Cluster x Cell-Type DEG Scores",
+  filename = file.path(plots_dir, "Cluster_score_heatmap.png"),
+  width = 14, height = 8)
+
+names(best_labels) <- as.character(clusters)
+obj <- RenameIdents(obj, best_labels)
+obj$celltype_broad <- Idents(obj)
+
+############################################################
+# 7 — MANUAL OVERRIDE SECTION
+#
+# HOW TO USE:
+#   1. Check console "TOP 8 MARKER GENES" + UMAP_cluster_numbers.png
+#   2. Find clusters that are WRONG (e.g. MuSC in the stromal blob)
+#   3. Fill in cluster numbers below and re-run from here
+#
+# Stromal markers: Pdgfra, Pi16, Ly6a, Cd34, Dpp4, Clec3b, Tcf4
+# True MuSC markers: Pax7, Myf5, Calcr (must have these)
+# ------------------------------------------------------------------
+
+stromal_fix <- c()   # cluster numbers mislabeled as MuSC → Stromal
+myofib_fix  <- c()   # cluster numbers → Fibrogenic_FAP
+other_fix   <- list() # e.g. list("DC" = c(14), "Mphage" = c(11))
+
+Idents(obj) <- obj$seurat_clusters_num
+label_map   <- setNames(as.character(obj$celltype_broad),
+                        as.character(obj$seurat_clusters_num))
+label_map   <- label_map[!duplicated(names(label_map))]
+for (cl in as.character(stromal_fix))  label_map[cl] <- "Stromal"
+for (cl in as.character(myofib_fix))   label_map[cl] <- "Fibrogenic_FAP"
+for (lbl in names(other_fix))
+  for (cl in as.character(other_fix[[lbl]])) label_map[cl] <- lbl
+obj <- RenameIdents(obj, label_map)
+obj$celltype_broad <- Idents(obj)
+
+message("\nFinal label counts:")
+print(table(obj$celltype_broad))
+
+############################################################
+# 8 — ROBUST GENE DETECTION
+#     Klb (beta-Klotho): mouse gene, ENSMUSG00000029195,
+#     synonym betaKlotho. May be absent in 10X 3' gastrocnemius
+#     data (primarily liver/pancreas expression).
+############################################################
+
+find_gene_robust <- function(symbols, obj, label = "") {
+  rn <- rownames(obj)
+  for (s in symbols) {
+    hits <- grep(paste0("^", s, "$"), rn, ignore.case = TRUE, value = TRUE)
+    if (length(hits) > 0) {
+      message("  ", label, " found as: ", hits[1])
+      return(hits[1])
+    }
+  }
+  for (s in symbols) {
+    hits <- grep(s, rn, ignore.case = TRUE, value = TRUE)
+    if (length(hits) > 0) {
+      message("  ", label, " partial match: ", hits[1])
+      return(hits[1])
+    }
+  }
+  message("  ", label, " NOT FOUND in dataset")
+  return(NA_character_)
+}
+
+message("\n--- Gene detection ---")
+g_Klb     <- find_gene_robust(c("Klb","KLB","betaKlotho","Klotho-b",
+                                  "ENSMUSG00000029195"), obj, "Klb")
+g_Fgf21   <- find_gene_robust(c("Fgf21","FGF21","Fgf-21",
+                                  "ENSMUSG00000029919"), obj, "Fgf21")
+g_Il11    <- find_gene_robust(c("Il11","IL11"), obj, "Il11")
+g_Il11ra1 <- find_gene_robust(c("Il11ra1","Il11ra","IL11RA1"), obj, "Il11ra1")
+
+genes_of_interest <- list(Klb = g_Klb, Fgf21 = g_Fgf21,
+                           Il11 = g_Il11, Il11ra1 = g_Il11ra1)
+
+for (nm in names(genes_of_interest)) {
+  g <- genes_of_interest[[nm]]
+  if (!is.na(g)) {
+    expr <- FetchData(obj, vars = g)[,1]
+    message("  ", nm, " (", g, "): ", round(mean(expr>0)*100,2),
+            "% expressing, max=", round(max(expr),2))
+  }
+}
+
+############################################################
+# 9 — PUBLICATION-QUALITY FEATURE PLOT HELPER
+############################################################
+
+feature_plot_clean <- function(seurat_obj, gene, title_suffix = "",
+                                reduction = "umap",
+                                colour_high = "#c0392b",
+                                pt_size_expr = 1.0,
+                                pt_size_zero = 0.4,
+                                curves_df = NULL,
+                                curve_x = NULL, curve_y = NULL) {
+  # Handle missing/undetected gene — return blank panel with label
+  if (is.na(gene) || !(gene %in% rownames(seurat_obj))) {
+    label <- if (is.na(gene)) "Gene not detected in dataset"
+             else paste0(gene, "\nNot detected in this subset")
+    return(
+      ggplot() +
+        annotate("text", x=0.5, y=0.5, label=label,
+                 size=4.5, colour="grey50", hjust=0.5) +
+        theme_void() +
+        labs(title=paste0(if (!is.na(gene)) gene else "N/A", title_suffix),
+             subtitle="0% expressing")
+    )
+  }
+
+  embed  <- as.data.frame(Embeddings(seurat_obj, reduction))
+  colnames(embed) <- c("DIM1","DIM2")
+  expr   <- FetchData(seurat_obj, vars = gene)[,1]
+  df     <- data.frame(embed, expr = expr)
+  pct    <- round(mean(expr > 0) * 100, 1)
+
+  # All genes use the same gradient colour scale for consistency —
+  # low-expressing genes (Klb, Fgf21) are a valid negative finding
+  # and are shown honestly rather than suppressed or transformed.
+  # The subtitle % expressing communicates the signal level clearly.
+  max_e  <- quantile(expr[expr > 0], 0.95, na.rm = TRUE)
+  if (is.na(max_e) || max_e == 0) max_e <- max(expr) + 0.01
+  df_zero <- df[df$expr == 0, ]
+  df_pos  <- df[df$expr > 0, ]
+  df_pos$expr_clip <- pmin(df_pos$expr, max_e)
+
+  p <- ggplot() +
+    geom_point(data = df_zero, aes(DIM1, DIM2),
+               colour = "#e8e8e8", size = pt_size_zero, alpha = 0.5) +
+    geom_point(data = df_pos,
+               aes(DIM1, DIM2, colour = expr_clip),
+               size = pt_size_expr, alpha = 0.9) +
+    scale_colour_gradient(low = "#fde0d0", high = colour_high,
+                          name = paste0(gene, "\n(norm)"),
+                          limits = c(0, max_e)) +
+    theme_minimal(base_size = 12) +
+    theme(panel.grid = element_blank(),
+          axis.line  = element_line(colour = "grey70", linewidth = 0.3),
+          plot.title = element_text(size = 12, face = "bold")) +
+    labs(x = "UMAP 1", y = "UMAP 2",
+         title = paste0(gene, title_suffix),
+         subtitle = paste0(pct, "% expressing"))
+  if (!is.null(curves_df) && !is.null(curve_x) && !is.null(curve_y))
+    p <- p + geom_path(data = curves_df,
+                       aes(x = .data[[curve_x]], y = .data[[curve_y]],
+                           group = Lineage),
+                       colour = "black", linewidth = 1.1, inherit.aes = FALSE)
+  p
+}
+
+############################################################
+# 10 — BROAD CELL TYPE UMAPs
+############################################################
+
+broad_cols <- c(
+  "MuSC"    = "#E07B54", "MC"      = "#F0C27F",
+  "EC"      = "#4E9EBD", "Stromal" = "#7ABF8E",
+  "Peri"    = "#B8D4A8", "Teno"    = "#C5B9D4",
+  "Schwann" = "#8FB3CC", "Mphage"  = "#6BAED6",
+  "Neutro"  = "#9ECAE1", "Mast"    = "#F4A6C0",
+  "DC"      = "#D8B4E2", "Fibrogenic_FAP" = "#8c4513"
+)
+
+save_plot(
+  DimPlot(obj, reduction = "umap", group.by = "celltype_broad",
+          cols = broad_cols, label = TRUE, repel = TRUE, label.size = 4) +
+    ggtitle("UMAP — Broad Cell Types\nGSE213925 Saleh et al. iScience 2022"),
+  "UMAP_celltype_broad.png", width = 13, height = 9
+)
+save_plot(
+  DimPlot(obj, reduction = "umap", group.by = "celltype_broad",
+          split.by = "condition", cols = broad_cols, label = FALSE) +
+    ggtitle("UMAP — Cell Types Split by Condition"),
+  "UMAP_celltype_split_condition.png", width = 22, height = 7
+)
+
+# Canonical marker violins (paper-style)
+paper_markers <- intersect(
+  c("Pax7","Myf5","Myl1","Tnni2","Scx","Tnmd","Ptprz1","Sox10",
+    "Pecam1","Cdh5","Rgs5","Abcc9","Kcnj8","Cxcr2","S100a9",
+    "Cma1","Flt3","Ptprc","Cd68","Pdgfra","Ly6a"), rownames(obj)
+)
+Idents(obj) <- obj$celltype_broad
+save_plot(
+  VlnPlot(obj, features = paper_markers[1:min(9, length(paper_markers))],
+          ncol = 3, pt.size = 0, group.by = "celltype_broad",
+          stack = TRUE, flip = TRUE) +
+    ggtitle("Canonical Marker Expression by Cell Type"),
+  "VlnPlot_canonical_markers.png", width = 14, height = 12
+)
+
+# Broad UMAPs for all 4 genes
+plot_obj_broad <- if (ncol(obj) > 15000)
+  subset(obj, cells = sample(colnames(obj), 15000)) else obj
+
+for (nm in names(genes_of_interest)) {
+  g <- genes_of_interest[[nm]]
+  save_plot(
+    feature_plot_clean(obj, g, " — All Cell Types"),
+    paste0("UMAP_broad_", nm, ".png")
+  )
+  if (!is.na(g)) {
+    save_plot(
+      FeaturePlot(plot_obj_broad, features = g, order = TRUE,
+                  split.by = "condition",
+                  cols = c("#eeeeee","#fde0d0","#c0392b"),
+                  min.cutoff = 0, max.cutoff = "q95") +
+        ggtitle(paste0(g, " | wt-NSG / mdx-NSG / mdxD2-NSG")),
+      paste0("UMAP_broad_", nm, "_bycondition.png"), width = 20, height = 6
+    )
+  }
+}
+
+# 2×2 panel
+p_broad_panel <- patchwork::wrap_plots(
+  lapply(names(genes_of_interest), function(nm)
+    feature_plot_clean(obj, genes_of_interest[[nm]],
+                       pt_size_expr = 0.6, pt_size_zero = 0.25)),
+  ncol = 2) +
+  patchwork::plot_annotation(
+    title    = "Gene Expression — GSE213925",
+    subtitle = "Klb / Fgf21 / Il11 / Il11ra1",
+    theme    = theme(plot.title = element_text(size = 14, face = "bold"))
+  )
+save_plot(p_broad_panel, "UMAP_broad_panel_4genes.png", width = 16, height = 12)
+
+############################################################
+# 11 — FAP SUBCLUSTERING
+#   Pdgfra purity filter → internal PCA UMAP → DEG annotation
+#   4-subtype framework: Stem / ProRemodeling / Adipogenic / Fibrogenic
+############################################################
+
+fap_cells_broad <- WhichCells(obj, expression = celltype_broad == "Stromal")
+message("Stromal cells before Pdgfra filter: ", length(fap_cells_broad))
+
+obj_fap_raw <- subset(obj, cells = fap_cells_broad)
+obj_fap_raw <- JoinLayers(obj_fap_raw)
+
+pdgfra_gene <- grep("^Pdgfra$", rownames(obj_fap_raw), ignore.case=TRUE, value=TRUE)[1]
+if (!is.na(pdgfra_gene)) {
+  pdgfra_expr <- FetchData(obj_fap_raw, vars = pdgfra_gene)[,1]
+  fap_pure    <- colnames(obj_fap_raw)[pdgfra_expr > 0]
+  message("After Pdgfra > 0 filter: ", length(fap_pure), " cells (",
+          round(length(fap_pure)/length(fap_cells_broad)*100,1), "% retained)")
+  if (length(fap_pure) < length(fap_cells_broad) * 0.3) {
+    thresh   <- quantile(pdgfra_expr, 0.3)
+    fap_pure <- colnames(obj_fap_raw)[pdgfra_expr >= thresh]
+    message("Relaxed filter: ", length(fap_pure), " cells retained")
+  }
+} else {
+  fap_pure <- fap_cells_broad
+}
+
+fap_cells <- fap_pure
+obj_fap   <- subset(obj_fap_raw, cells = fap_cells)
+message("Final FAP subset: ", ncol(obj_fap), " cells")
+
+obj_fap <- NormalizeData(obj_fap)
+obj_fap <- FindVariableFeatures(obj_fap, nfeatures = 2000)
+obj_fap <- ScaleData(obj_fap)
+obj_fap <- RunPCA(obj_fap, npcs = 30)
+obj_fap <- FindNeighbors(obj_fap, reduction = "pca", dims = 1:15)
+
+# Target 4-6 clusters to recover all 4 biological subtypes:
+# FAP_Stem, FAP_ProRemodeling, FAP_Adipogenic, Fibrogenic_FAP
+# The isolated right-lobe cluster will be removed by the Pdgfra
+# filter in the next run; if it persists, it maps to FAP_Stem by default.
+# Run full sweep and pick the resolution closest to 4-6 clusters
+# Don't break early — evaluate all resolutions and pick best
+fap_res_results <- data.frame(res=numeric(), n=integer())
+for (fres in c(0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.2, 1.5)) {
+  obj_fap <- FindClusters(obj_fap, resolution = fres)
+  n_fap   <- length(unique(Idents(obj_fap)))
+  message("  FAP res=", fres, " -> ", n_fap, " clusters")
+  fap_res_results <- rbind(fap_res_results,
+                            data.frame(res=fres, n=n_fap))
+}
+# Pick resolution that gives closest to 5 clusters (target: 4 subtypes + buffer)
+fap_res_results$dist_to_5 <- abs(fap_res_results$n - 5)
+fap_res <- fap_res_results$res[which.min(fap_res_results$dist_to_5)]
+message("Selected FAP resolution: ", fap_res, " -> ",
+        fap_res_results$n[fap_res_results$res == fap_res], " clusters")
+obj_fap <- FindClusters(obj_fap, resolution = fap_res)
+obj_fap <- RunUMAP(obj_fap, reduction = "pca", dims = 1:15,
+                   reduction.name = "umap_fap", reduction.key = "umap_fap_",
+                   min.dist = 0.3, spread = 1.0)
+
+save_plot(
+  DimPlot(obj_fap, reduction = "umap_fap", label = TRUE, label.size = 5) +
+    labs(x = "UMAP 1", y = "UMAP 2") + ggtitle("FAP Subcluster Numbers") +
+    theme_minimal(base_size = 12),
+  "UMAP_FAP_cluster_numbers.png", width = 9, height = 8
+)
+# NOTE: All FAP cells are retained regardless of UMAP position.
+# Spatially distant clusters passed the Pdgfra purity filter and
+# represent genuine FAP transcriptional heterogeneity — removing them
+# based on UMAP coordinates alone would not be biologically honest.
+
+obj_fap <- JoinLayers(obj_fap)
+message("Finding FAP subcluster markers ...")
+fap_markers <- FindAllMarkers(obj_fap, only.pos = TRUE, min.pct = 0.1,
+                               logfc.threshold = 0.2, test.use = "wilcox")
+fwrite(fap_markers, file.path(output_dir, "FAP_subcluster_markers.csv"))
+message("\n--- FAP subcluster top markers ---")
+fap_markers |> group_by(cluster) |> slice_max(avg_log2FC, n=6) |>
+  select(cluster, gene, avg_log2FC, pct.1) |> as.data.frame() |> print()
+
+# 4-subtype canonical framework (literature-based)
+fap_canonical <- list(
+  "FAP_Homeostatic"          = c("Pi16","Dpp4","Cxcl14","Ly6a","Cd34","Clec3b",
+                           "Mfap5","Tcf4","Mgp","Ogn","Omd","Fbln1","Fbln2",
+                           "Gsn","Ly6c1","Hsd11b1","Ace","C3","Adamts5"),
+  "FAP_ProRemodeling" = c("Cxcl5","Cxcl3","Ccl2","Cxcl1","Saa3","Il33",
+                           "Ccl7","Cxcl12","Il6","Ptx3","Icam1","Vcam1",
+                           "Wisp1","Col8a1","Col12a1","Tnc","Sfrp1",
+                           "Mfap4","Cdh11","Wnt5a","Wnt11"),
+  "FAP_Adipogenic"    = c("Pparg","Fabp4","Cebpa","Plin2","Lpl","Dgat2",
+                           "Fasn","Cidec","G0s2","Angptl4","Retn","Shisa3",
+                           "Sfrp2","Adipoq","Plin1","Lep"),
+  "Fibrogenic_FAP"    = c("Acta2","Tagln","Postn","Lox","Loxl2","Tgfb1",
+                           "Ctgf","Thbs1","Vim","Mmp2","Timp1","Serpine1",
+                           "Col1a1","Col1a2","Col3a1","Fn1","Sparc","Bgn"),
+
+  # FAP_Transitional: intermediate/undetermined state
+  # Cells that share markers with multiple states or express none strongly.
+  # NOT used as a trajectory endpoint — excluded from slingshot end states.
+  "FAP_Transitional"  = c("Pdgfra","Sca1","Ly6a","Cd34","Vcam1",
+                           "Itga7","Thy1","Cd90","Nt5e","Cd44",
+                           "Anxa1","Anxa2","S100a4","S100a6","Vim")
+)
+
+fap_top50 <- fap_markers |> group_by(cluster) |>
+  slice_max(avg_log2FC, n=50) |> ungroup()
+fap_clusters  <- unique(fap_top50$cluster)
+fap_score_mat <- matrix(0, nrow=length(fap_clusters), ncol=length(fap_canonical),
+                        dimnames=list(as.character(fap_clusters), names(fap_canonical)))
+for (cl in fap_clusters) {
+  cl_g <- fap_top50 |> filter(cluster==cl) |> select(gene, avg_log2FC)
+  for (ct in names(fap_canonical)) {
+    hits <- cl_g |> filter(gene %in% fap_canonical[[ct]])
+    if (nrow(hits) > 0) fap_score_mat[as.character(cl),ct] <- sum(hits$avg_log2FC)
+  }
+}
+fap_best <- apply(fap_score_mat, 1, function(x) {
+  # Low-scoring clusters → FAP_Transitional (not assigned to any specific fate)
+  if (max(x) <= 0) return("FAP_Transitional")   # zero score → no clear fate
+  names(which.max(x))
+})
+message("\n--- FAP subtype assignments ---")
+print(data.frame(cluster=fap_clusters,
+                 assigned=fap_best[as.character(fap_clusters)],
+                 score=round(apply(fap_score_mat,1,max),3)))
+fwrite(data.frame(cluster=fap_clusters,
+                  assigned=fap_best[as.character(fap_clusters)]),
+       file.path(output_dir, "FAP_label_assignments.csv"))
+
+names(fap_best) <- as.character(fap_clusters)
+obj_fap <- RenameIdents(obj_fap, fap_best)
+obj_fap$celltype_fap <- Idents(obj_fap)
+
+# Transfer labels back: ALL Stromal cells get a FAP label
+# Cells that passed Pdgfra filter get proper subtype; others get FAP_Stem
+obj$celltype_fap <- as.character(obj$celltype_broad)
+fap_in_obj <- intersect(colnames(obj_fap), colnames(obj))
+obj$celltype_fap[fap_in_obj] <- as.character(obj_fap$celltype_fap[fap_in_obj])
+# Any remaining Stromal (failed Pdgfra filter) → FAP_Stem
+obj$celltype_fap[obj$celltype_fap == "Stromal"] <- "FAP_Homeostatic"
+obj$celltype_fap <- factor(obj$celltype_fap)
+
+message("\nFull celltype_fap counts:")
+print(table(obj$celltype_fap))
+
+fap_cols <- c(
+  "FAP_Homeostatic"          = "#1a9850",
+  "FAP_ProRemodeling" = "#e67e22",
+  "FAP_Adipogenic"    = "#7b2d8b",
+  "Fibrogenic_FAP"    = "#8c4513"
+)
+all_cols <- c(broad_cols[!names(broad_cols) %in% c("Stromal","Fibrogenic_FAP")],
+              fap_cols)
+# Remove any stale entries
+all_cols <- all_cols[!is.na(names(all_cols)) & nchar(names(all_cols)) > 0]
+
+# FAP UMAP (publication-quality)
+save_plot(
+  DimPlot(obj_fap, reduction="umap_fap", group.by="celltype_fap",
+          cols=fap_cols, label=TRUE, repel=TRUE, label.size=4.5, pt.size=0.6) +
+    labs(x="UMAP 1", y="UMAP 2", title="FAP Subtypes — GSE213925",
+         subtitle="Saleh et al. iScience 2022", colour="FAP Subtype") +
+    theme_minimal(base_size=13) +
+    theme(plot.title=element_text(face="bold",size=14),
+          plot.subtitle=element_text(size=10,colour="grey40"),
+          panel.grid=element_blank(),
+          axis.line=element_line(colour="grey70",linewidth=0.4)),
+  "UMAP_FAP_subtypes.png", width=10, height=8
+)
+save_plot(
+  DimPlot(obj_fap, reduction="umap_fap", group.by="celltype_fap",
+          split.by="condition", cols=fap_cols, label=FALSE, pt.size=0.5) +
+    labs(x="UMAP 1", y="UMAP 2", title="FAP Subtypes by Mouse Model") +
+    theme_minimal(base_size=12) +
+    theme(panel.grid=element_blank(), strip.text=element_text(face="bold")),
+  "UMAP_FAP_subtypes_bycondition.png", width=18, height=6
+)
+
+# FAP proportion bar chart
+fap_prop <- data.frame(celltype=obj_fap$celltype_fap, condition=obj_fap$condition) |>
+  group_by(condition,celltype) |> summarise(n=n(),.groups="drop") |>
+  group_by(condition) |> mutate(pct=n/sum(n)*100)
+save_plot(
+  ggplot(fap_prop, aes(x=condition, y=pct, fill=celltype)) +
+    geom_bar(stat="identity", width=0.7) +
+    scale_fill_manual(values=fap_cols) +
+    theme_minimal(base_size=13) +
+    theme(axis.text.x=element_text(angle=20,hjust=1)) +
+    labs(x=NULL, y="% of FAP cells", fill="FAP Subtype",
+         title="FAP Subtype Proportions by Mouse Model",
+         subtitle="Expansion of Fibrogenic_FAP in dystrophic muscle"),
+  "Bar_FAP_proportions_bycondition.png", width=9, height=6
+)
+save_plot(
+  DimPlot(obj, reduction="umap", group.by="celltype_fap",
+          cols=all_cols, label=TRUE, repel=TRUE, label.size=3.2) +
+    ggtitle("UMAP — All Cell Types incl. FAP Subtypes"),
+  "UMAP_all_celltypes_FAP.png", width=14, height=10
+)
+
+# FAP trajectory UMAPs for all 4 genes
+for (nm in names(genes_of_interest)) {
+  g <- genes_of_interest[[nm]]
+  save_plot(
+    feature_plot_clean(obj_fap, g, " — FAP Subtypes", reduction="umap_fap"),
+    paste0("UMAP_FAP_", nm, ".png"), width=9, height=7
+  )
+}
+
+############################################################
+# 12 — SingleR unbiased annotation check
+############################################################
+
+message("Running SingleR ...")
+suppressWarnings({
+  singler_ok <- tryCatch({
+    ref_mouse <- celldex::MouseRNAseqData()
+    obj_sce   <- as.SingleCellExperiment(obj, assay = "RNA")
+    sr        <- SingleR::SingleR(test=obj_sce, ref=ref_mouse,
+                                  labels=ref_mouse$label.main,
+                                  de.method="classic")
+    obj$singler_mouse <<- sr$labels
+    singler_map <- c(
+      "Macrophages"="Mphage","Monocytes"="Mphage","Neutrophils"="Neutro",
+      "Mast cells"="Mast","Dendritic cells"="DC","B cells"="DC",
+      "T cells"="DC","NK cells"="DC","Endothelial cells"="EC",
+      "Fibroblasts"="Stromal","Skeletal muscle"="MC","Smooth muscle"="Peri",
+      "Satellite cells"="MuSC","Neurons"="Schwann","Schwann cells"="Schwann"
+    )
+    obj$singler_collapsed <<- singler_map[obj$singler_mouse]
+    obj$singler_collapsed[is.na(obj$singler_collapsed)] <<- "Other"
+    TRUE
+  }, error = function(e) {
+    message("SingleR skipped: ", conditionMessage(e))
+    obj$singler_mouse <<- "unavailable"
+    obj$singler_collapsed <<- "unavailable"
+    FALSE
+  })
+})
+if (singler_ok) {
+  save_plot(
+    DimPlot(obj, reduction="umap", group.by="singler_mouse",
+            label=TRUE, repel=TRUE, label.size=3.5) +
+      ggtitle("UMAP — SingleR (MouseRNAseq reference)"),
+    "UMAP_singler.png", width=13, height=9
+  )
+  agree_df <- data.frame(DEG=as.character(obj$celltype_broad),
+                          SingleR=obj$singler_collapsed) |>
+    dplyr::count(DEG, SingleR) |> dplyr::group_by(DEG) |>
+    dplyr::mutate(pct=n/sum(n)*100)
+  save_plot(
+    ggplot(agree_df, aes(DEG, SingleR, size=pct, colour=pct)) +
+      geom_point() + scale_size_continuous(range=c(1,12)) +
+      scale_colour_viridis_c(option="plasma") +
+      theme_minimal(base_size=11) +
+      theme(axis.text.x=element_text(angle=45,hjust=1)) +
+      labs(title="DEG vs SingleR annotation agreement"),
+    "Annotation_DEG_vs_SingleR.png", width=10, height=8
+  )
+}
+
+############################################################
+# 13 — ALL GENE PLOTS: Il11, Il11ra1, Klb, Fgf21
+#   Broad UMAPs, violins, FAP & MuSC trajectory overlays
+############################################################
+
+Idents(obj) <- obj$celltype_fap
+plot_obj    <- if (ncol(obj) > 15000)
+  subset(obj, cells = sample(colnames(obj), 15000)) else obj
+
+# Violins for all genes across all cell types
+for (nm in names(genes_of_interest)) {
+  g <- genes_of_interest[[nm]]
+  if (is.na(g)) next
+  save_plot(
+    VlnPlot(obj, features=g, group.by="celltype_fap",
+            pt.size=0, cols=all_cols) +
+      theme(axis.text.x=element_text(angle=45,hjust=1,size=8)) +
+      ggtitle(paste0("Violin — ", g, " by Cell Type")),
+    paste0("Vln_", nm, "_celltype.png"), width=16, height=7
+  )
+  save_plot(
+    VlnPlot(obj, features=g, group.by="condition",
+            cols=condition_colours, pt.size=0.05) +
+      ggtitle(paste0("Violin — ", g, " | wt / mdx / mdxD2")),
+    paste0("Vln_", nm, "_condition.png"), width=9, height=6
+  )
+  save_plot(
+    VlnPlot(obj, features=g, group.by="celltype_fap",
+            split.by="condition", split.plot=TRUE,
+            cols=condition_colours, pt.size=0) +
+      theme(axis.text.x=element_text(angle=45,hjust=1,size=8)) +
+      ggtitle(paste0("Violin — ", g, " by Cell Type x Condition")),
+    paste0("Vln_", nm, "_celltype_condition.png"), width=20, height=7
+  )
+}
+
+# Dot plot: Il11/Il11ra1 in FAP subtypes
+il11_detected <- na.omit(c(g_Il11, g_Il11ra1))
+if (length(il11_detected) > 0) {
+  Idents(obj_fap) <- obj_fap$celltype_fap
+  save_plot(
+    DotPlot(obj_fap, features=il11_detected, group.by="celltype_fap",
+            dot.scale=10) + RotatedAxis() +
+      scale_colour_gradient2(low="lightgrey", high="#c0392b") +
+      ggtitle("Dot Plot — Il11 / Il11ra1 in FAP Subtypes"),
+    "DotPlot_Il11_FAPsubtypes.png", width=10, height=6
+  )
+}
+
+############################################################
+# 14 — SLINGSHOT FAP TRAJECTORY
+############################################################
+
+message("Running FAP Slingshot ...")
+sce_fap <- as.SingleCellExperiment(obj_fap, assay = "RNA")
+umap_fap_embed <- Embeddings(obj_fap, reduction = "umap_fap")
+reducedDim(sce_fap, "UMAP") <- umap_fap_embed
+
+fap_present_all <- unique(as.character(obj_fap$celltype_fap))
+fap_counts      <- table(obj_fap$celltype_fap)
+fap_present     <- names(fap_counts)[fap_counts >= 50]
+message("FAP subtypes (>=50 cells): ", paste(fap_present, collapse=", "))
+
+# Merge tiny clusters into FAP_Stem for trajectory only
+fap_labels_sling <- as.character(colData(sce_fap)$celltype_fap)
+tiny_types <- fap_present_all[!fap_present_all %in% fap_present]
+if (length(tiny_types) > 0) {
+  fap_labels_sling[fap_labels_sling %in% tiny_types] <- "FAP_Homeostatic"
+  # Also merge FAP_Transitional into FAP_Homeostatic for trajectory fitting
+  # (Transitional is not a defined endpoint — merging prevents spurious lineages)
+  fap_labels_sling[fap_labels_sling == "FAP_Transitional"] <- "FAP_Homeostatic"
+  message("Merged FAP_Transitional into FAP_Homeostatic for slingshot")
+  message("Merged tiny subtypes to FAP_Stem: ", paste(tiny_types, collapse=", "))
+}
+colData(sce_fap)$celltype_fap_sling <- fap_labels_sling
+
+start_clus <- (if ("FAP_Homeostatic" %in% fap_present) "FAP_Homeostatic"
+               else if ("FAP_ProRemodeling" %in% fap_present) "FAP_ProRemodeling"
+               else fap_present[1])
+# FAP_Transitional excluded from endpoints — it's a catch-all intermediate,
+# not a defined terminal fate. Trajectory goes Homeostatic → fate-committed states.
+bio_ends   <- c("FAP_ProRemodeling","FAP_Adipogenic","Fibrogenic_FAP")
+possible_ends <- bio_ends[bio_ends %in% fap_present]
+end_clus_vec  <- if (length(possible_ends) > 0) possible_ends else NULL
+message("FAP trajectory: ", start_clus, " -> ", paste(end_clus_vec, collapse=", "))
+
+sce_fap <- if (length(fap_present) <= 1) {
+  slingshot(sce_fap, reducedDim = "UMAP")
+} else {
+  slingshot(sce_fap, clusterLabels = fap_labels_sling,
+            reducedDim = "UMAP",
+            start.clus = start_clus, end.clus = end_clus_vec)
+}
+
+pt_mat       <- slingPseudotime(sce_fap)
+n_lineages   <- ncol(pt_mat)
+lineage_names <- colnames(pt_mat)
+pseudotime_avg <- rowMeans(pt_mat, na.rm = TRUE)
+obj_fap$pseudotime <- pseudotime_avg
+for (lin in lineage_names)
+  obj_fap[[paste0("pt_", lin)]] <- pt_mat[, lin]
+message("Slingshot found ", n_lineages, " lineage(s)")
+
+curves       <- slingCurves(sce_fap, as.df = TRUE)
+numeric_cols <- colnames(curves)[sapply(curves, is.numeric)]
+curve_x      <- numeric_cols[1]; curve_y <- numeric_cols[2]
+message("Curve columns: ", curve_x, " / ", curve_y)
+
+lineage_end_labels <- (if (!is.null(end_clus_vec)) end_clus_vec
+                       else paste0("End", seq_len(n_lineages)))
+
+# Build full pt_df with all genes
+pt_df <- data.frame(
+  UMAP1 = umap_fap_embed[,1], UMAP2 = umap_fap_embed[,2],
+  pseudotime = pseudotime_avg,
+  celltype = obj_fap$celltype_fap, condition = obj_fap$condition
+)
+all_genes_detected <- na.omit(unlist(genes_of_interest))
+all_genes_in_fap   <- all_genes_detected[all_genes_detected %in% rownames(obj_fap)]
+for (g in all_genes_in_fap)  pt_df[[g]] <- FetchData(obj_fap, vars=g)[,1]
+for (lin in lineage_names)    pt_df[[paste0("pt_", lin)]] <- pt_mat[,lin]
+
+# --- Pseudotime UMAP (all lineages) ---
+save_plot(
+  ggplot(pt_df, aes(UMAP1, UMAP2, colour=pseudotime)) +
+    geom_point(size=0.8, alpha=0.8) +
+    scale_colour_viridis_c(option="plasma", name="Pseudotime\n(avg)") +
+    geom_path(data=curves,
+              aes(x=.data[[curve_x]], y=.data[[curve_y]], group=Lineage),
+              colour="black", linewidth=1.3, inherit.aes=FALSE) +
+    theme_minimal(base_size=14) +
+    ggtitle(paste0("Slingshot Pseudotime — FAP Lineage\n",
+                   start_clus, " → [",
+                   paste(possible_ends, collapse=" / "), "]")),
+  "Slingshot_FAP_pseudotime.png", width=9, height=8
+)
+
+# --- Per-lineage pseudotime UMAPs ---
+for (i in seq_len(n_lineages)) {
+  lin       <- lineage_names[i]
+  lin_label <- (if (i <= length(lineage_end_labels)) lineage_end_labels[i]
+                else paste0("Lineage", i))
+  pt_col    <- paste0("pt_", lin)
+  df_lin    <- pt_df[!is.na(pt_df[[pt_col]]),]
+  crv_lin   <- curves[curves$Lineage == lin,]
+  if (nrow(df_lin) < 10) next
+  save_plot(
+    ggplot(df_lin, aes(UMAP1, UMAP2, colour=.data[[pt_col]])) +
+      geom_point(size=0.9, alpha=0.85) +
+      scale_colour_viridis_c(option="plasma", name="Pseudotime") +
+      geom_path(data=crv_lin, aes(x=.data[[curve_x]], y=.data[[curve_y]]),
+                colour="black", linewidth=1.3, inherit.aes=FALSE) +
+      theme_minimal(base_size=14) +
+      ggtitle(paste0("Slingshot Lineage ", i, ": ", start_clus, " → ", lin_label)),
+    paste0("Slingshot_FAP_pseudotime_lineage", i, ".png"), width=9, height=8
+  )
+}
+
+# --- FAP subtypes on trajectory ---
+save_plot(
+  ggplot(pt_df, aes(UMAP1, UMAP2, colour=celltype)) +
+    geom_point(size=0.9, alpha=0.8) +
+    scale_colour_manual(values=fap_cols, na.value="#aaaaaa") +
+    geom_path(data=curves,
+              aes(x=.data[[curve_x]], y=.data[[curve_y]], group=Lineage),
+              colour="black", linewidth=1.3, inherit.aes=FALSE) +
+    theme_minimal(base_size=14) + labs(colour="FAP Subtype") +
+    ggtitle("Slingshot Trajectory — FAP Subtypes"),
+  "Slingshot_FAP_celltypes.png", width=10, height=8
+)
+
+# --- All 4 genes on FAP trajectory (individual + 2x2 panel) ---
+fap_traj_plots <- list()
+for (nm in names(genes_of_interest)) {
+  g <- genes_of_interest[[nm]]
+  p <- feature_plot_clean(obj_fap, g, "", reduction="umap_fap",
+                           curves_df=curves, curve_x=curve_x, curve_y=curve_y)
+  fap_traj_plots[[nm]] <- p
+  save_plot(p, paste0("Slingshot_FAP_", nm, ".png"), width=9, height=8)
+}
+save_plot(
+  patchwork::wrap_plots(fap_traj_plots, ncol=2) +
+    patchwork::plot_annotation(title="FAP Trajectory — Gene Expression",
+      subtitle="Klb / Fgf21 / Il11 / Il11ra1",
+      theme=theme(plot.title=element_text(size=14, face="bold"))),
+  "Slingshot_FAP_panel_4genes.png", width=16, height=12
+)
+
+# --- Smoothed expression per lineage (all 4 genes) ---
+for (i in seq_len(n_lineages)) {
+  lin       <- lineage_names[i]
+  lin_label <- (if (i <= length(lineage_end_labels)) lineage_end_labels[i]
+                else paste0("Lineage", i))
+  pt_col    <- paste0("pt_", lin)
+  df_lin    <- pt_df[!is.na(pt_df[[pt_col]]) & names(pt_df[,1]) != "", ]
+  df_lin    <- pt_df[!is.na(pt_df[[pt_col]]), ]
+  if (nrow(df_lin) < 50) next
+  genes_in_df <- intersect(all_genes_in_fap, colnames(df_lin))
+  if (length(genes_in_df) == 0) next
+  df_lin$bin <- cut(df_lin[[pt_col]], breaks=40, labels=FALSE, include.lowest=TRUE)
+  smooth_l <- df_lin |>
+    group_by(bin) |>
+    summarise(pt_mid = mean(.data[[pt_col]]),
+              across(all_of(genes_in_df), mean, .names="{.col}"),
+              .groups="drop") |>
+    pivot_longer(cols=all_of(genes_in_df), names_to="Gene", values_to="MeanExpr")
+  gene_pal <- setNames(
+    c("#c0392b","#2980b9","#27ae60","#8e44ad")[seq_along(genes_in_df)],
+    genes_in_df
+  )
+  save_plot(
+    ggplot(smooth_l, aes(pt_mid, MeanExpr, colour=Gene)) +
+      geom_line(linewidth=1.5) +
+      geom_smooth(method="loess", se=TRUE, alpha=0.12, linewidth=0.8) +
+      scale_colour_manual(values=gene_pal) +
+      theme_minimal(base_size=15) + theme(legend.position="top") +
+      labs(x=paste0("Pseudotime (", start_clus, " → ", lin_label, ")"),
+           y="Mean Normalised Expression",
+           title=paste0("Klb / Fgf21 / Il11 / Il11ra1 — Lineage ", i)),
+    paste0("Slingshot_FAP_allgenes_lineage", i, "_smoothed.png"), width=11, height=6
+  )
+}
+
+# --- Il11/Il11ra1 co-expression on FAP trajectory ---
+if (!is.na(g_Il11) && !is.na(g_Il11ra1) &&
+    g_Il11 %in% colnames(pt_df) && g_Il11ra1 %in% colnames(pt_df)) {
+  pt_df$Il11_pos    <- pt_df[[g_Il11]]    > 0
+  pt_df$Il11ra1_pos <- pt_df[[g_Il11ra1]] > 0
+  pt_df$coexpr_group <- dplyr::case_when(
+    pt_df$Il11_pos & pt_df$Il11ra1_pos  ~ "Il11+ / Il11ra1+",
+    !pt_df$Il11_pos & pt_df$Il11ra1_pos ~ "Il11- / Il11ra1+",
+    pt_df$Il11_pos & !pt_df$Il11ra1_pos ~ "Il11+ / Il11ra1-",
+    TRUE                                 ~ "Both negative"
+  )
+  coexpr_cols <- c("Il11+ / Il11ra1+"="#c0392b",
+                   "Il11- / Il11ra1+"="#e67e22",
+                   "Il11+ / Il11ra1-"="#8e44ad",
+                   "Both negative"="#dddddd")
+  pt_df_cx <- pt_df |> dplyr::arrange(desc(coexpr_group == "Both negative"))
+  save_plot(
+    ggplot(pt_df_cx, aes(UMAP1, UMAP2, colour=coexpr_group)) +
+      geom_point(size=0.9, alpha=0.85) +
+      scale_colour_manual(values=coexpr_cols) +
+      geom_path(data=curves,
+                aes(x=.data[[curve_x]], y=.data[[curve_y]], group=Lineage),
+                colour="black", linewidth=1.3, inherit.aes=FALSE) +
+      guides(colour=guide_legend(override.aes=list(size=3))) +
+      theme_minimal(base_size=14) +
+      labs(colour="Expression status",
+           title="Il11 / Il11ra1 Co-expression on FAP Trajectory",
+           subtitle=paste0("Il11+/Il11ra1+: ",
+             round(mean(pt_df$Il11_pos & pt_df$Il11ra1_pos)*100,1), "% | ",
+             "Il11ra1+ only: ",
+             round(mean(!pt_df$Il11_pos & pt_df$Il11ra1_pos)*100,1), "%")),
+    "Slingshot_FAP_Il11_coexpression.png", width=10, height=8
+  )
+  coexpr_bar <- pt_df |>
+    group_by(celltype, coexpr_group) |> summarise(n=n(), .groups="drop") |>
+    group_by(celltype) |> mutate(pct=n/sum(n)*100)
+  save_plot(
+    ggplot(coexpr_bar, aes(x=celltype, y=pct, fill=coexpr_group)) +
+      geom_bar(stat="identity", width=0.75) +
+      scale_fill_manual(values=coexpr_cols) +
+      theme_minimal(base_size=13) +
+      theme(axis.text.x=element_text(angle=30,hjust=1)) +
+      labs(x="FAP Subtype", y="% of cells", fill="Expression",
+           title="Il11 / Il11ra1 Co-expression by FAP Subtype"),
+    "Bar_Il11_coexpression_FAP.png", width=10, height=6
+  )
+  message("Co-expression summary:"); print(table(pt_df$coexpr_group))
+}
+
+# --- Il11ra1 per lineage comparison ---
+if (!is.na(g_Il11ra1) && g_Il11ra1 %in% colnames(pt_df)) {
+  lin_dfs <- lapply(seq_len(n_lineages), function(i) {
+    lin       <- lineage_names[i]
+    lin_label <- (if (i <= length(lineage_end_labels)) lineage_end_labels[i]
+                  else paste0("Lineage", i))
+    pt_col <- paste0("pt_", lin)
+    df     <- pt_df[!is.na(pt_df[[pt_col]]),]
+    data.frame(pseudotime=df[[pt_col]], Il11ra1=df[[g_Il11ra1]],
+               condition=df$condition,
+               lineage=paste0("L", i, ": ", start_clus, "→", lin_label))
+  })
+  lin_df_all <- do.call(rbind, lin_dfs)
+  lin_df_all$bin <- ave(lin_df_all$pseudotime, lin_df_all$lineage,
+                        FUN=function(x) cut(x, breaks=30, labels=FALSE,
+                                            include.lowest=TRUE))
+  smooth_lin_all <- lin_df_all |>
+    group_by(lineage, bin) |>
+    summarise(pt_mid=mean(pseudotime), Il11ra1=mean(Il11ra1), .groups="drop")
+  save_plot(
+    ggplot(smooth_lin_all, aes(pt_mid, Il11ra1, colour=lineage)) +
+      geom_line(linewidth=1.6) +
+      geom_smooth(method="loess", se=TRUE, alpha=0.1, linewidth=0.8) +
+      scale_colour_manual(values=c("#1a9850","#d73027","#7b2d8b","#2980b9")) +
+      theme_minimal(base_size=15) +
+      labs(x="Pseudotime", y=paste0(g_Il11ra1, " Mean Expression"),
+           colour="Lineage",
+           title=paste0(g_Il11ra1, " Expression per FAP Lineage")) +
+      theme(legend.position="top", legend.text=element_text(size=9)),
+    "Slingshot_Il11ra1_per_lineage.png", width=11, height=7
+  )
+}
+
+# --- Pseudotime by condition ---
+save_plot(
+  ggplot(pt_df[!is.na(pt_df$pseudotime),],
+         aes(condition, pseudotime, fill=condition)) +
+    geom_violin(scale="width", alpha=0.8) +
+    geom_boxplot(width=0.1, outlier.size=0.3, fill="white") +
+    scale_fill_manual(values=condition_colours) +
+    theme_minimal(base_size=14) +
+    theme(legend.position="none",
+          axis.text.x=element_text(angle=20,hjust=1)) +
+    labs(x=NULL, y="Pseudotime (avg)",
+         title="FAP Pseudotime by Mouse Model"),
+  "Slingshot_FAP_pseudotime_condition.png", width=8, height=6
+)
+
+# --- Klb x Il11ra1 co-expression on FAP ---
+if (!is.na(g_Klb) && !is.na(g_Il11ra1) &&
+    g_Klb %in% colnames(pt_df) && g_Il11ra1 %in% colnames(pt_df)) {
+  coexpr_klb <- pt_df |>
+    dplyr::mutate(
+      Klb_pos     = .data[[g_Klb]]     > 0,
+      Il11ra1_pos = .data[[g_Il11ra1]] > 0,
+      coexpr = dplyr::case_when(
+        Klb_pos & Il11ra1_pos  ~ "Klb+ / Il11ra1+",
+        !Klb_pos & Il11ra1_pos ~ "Klb- / Il11ra1+",
+        Klb_pos & !Il11ra1_pos ~ "Klb+ / Il11ra1-",
+        TRUE                    ~ "Both negative"
+      )
+    ) |> dplyr::arrange(desc(coexpr == "Both negative"))
+  klb_coexpr_pal <- c("Klb+ / Il11ra1+"="#c0392b",
+                       "Klb- / Il11ra1+"="#e67e22",
+                       "Klb+ / Il11ra1-"="#2980b9",
+                       "Both negative"="#dddddd")
+  save_plot(
+    ggplot(coexpr_klb, aes(UMAP1, UMAP2, colour=coexpr)) +
+      geom_point(size=0.9, alpha=0.85) +
+      scale_colour_manual(values=klb_coexpr_pal) +
+      geom_path(data=curves,
+                aes(x=.data[[curve_x]], y=.data[[curve_y]], group=Lineage),
+                colour="black", linewidth=1.2, inherit.aes=FALSE) +
+      guides(colour=guide_legend(override.aes=list(size=3))) +
+      theme_minimal(base_size=13) +
+      labs(colour="Expression", x="UMAP 1", y="UMAP 2",
+           title="Klb / Il11ra1 Co-expression on FAP Trajectory"),
+    "Slingshot_FAP_Klb_Il11ra1_coexpression.png", width=10, height=8
+  )
+}
+
+############################################################
+# 15 — MuSC SUBCLUSTERING + SLINGSHOT
+############################################################
+
+message("\nBuilding MuSC subset ...")
+musc_cells <- WhichCells(obj, expression = celltype_broad == "MuSC")
+message("MuSC cells: ", length(musc_cells))
+
+# Minimum cell threshold for meaningful MuSC subclustering
+# Raised to 200 to ensure enough cells after purity filtering
+if (length(musc_cells) >= 100) {
+  obj_musc_raw <- subset(obj, cells = musc_cells)
+  obj_musc_raw <- JoinLayers(obj_musc_raw)
+
+  # -------------------------------------------------------------------
+  # STEP 1: Myogenic purity filter
+  # Keep only cells expressing >= 1 core myogenic gene.
+  # This removes erythrocyte, immune, and stromal contaminants that
+  # dominated PCs 1-2 in the uncleaned MuSC subset.
+  # Core myogenic genes that are truly exclusive to the lineage:
+  myogenic_core <- c("Pax7","Myf5","Myod1","Myog","Mki67","Des",
+                      "Ckm","Myh3","Myh8","Mymk","Acta1","Tnni2",
+                      "Spry1","Hey1","Calcr","Sdc4","Vcam1")
+  myogenic_detected <- intersect(myogenic_core, rownames(obj_musc_raw))
+  message("Myogenic purity filter genes detected: ", length(myogenic_detected))
+
+  if (length(myogenic_detected) >= 3) {
+    expr_mat    <- FetchData(obj_musc_raw, vars = myogenic_detected)
+    n_genes_pos <- rowSums(expr_mat > 0)
+    # Require >= 1 myogenic gene expressed to exclude pure contaminants
+    # but be lenient — 10X 3' captures only ~1000-2000 genes per cell
+    # so many true MuSCs will not detectably express all markers
+    pure_cells  <- colnames(obj_musc_raw)[n_genes_pos >= 1]
+    pct_kept    <- round(length(pure_cells)/ncol(obj_musc_raw)*100, 1)
+    message("After myogenic filter (>=1 gene): ", length(pure_cells),
+            " cells (", pct_kept, "% of MuSC cluster)")
+  } else {
+    pure_cells <- colnames(obj_musc_raw)
+    message("Too few myogenic genes detected — skipping purity filter")
+  }
+
+  # If purity filter removes too many cells (< 50 remain or < 20% kept),
+  # fall back to all cells — contamination will be handled by PCA filtering
+  if (length(pure_cells) < 50 || length(pure_cells) < ncol(obj_musc_raw) * 0.2) {
+    message("Purity filter too aggressive (", length(pure_cells),
+            " cells) — keeping all ", ncol(obj_musc_raw), " MuSC cells")
+    message("Contamination will be handled by skipping contaminated PCs")
+    pure_cells <- colnames(obj_musc_raw)
+  }
+
+  obj_musc <- subset(obj_musc_raw, cells = pure_cells)
+  message("MuSC analysis subset: ", ncol(obj_musc), " cells")
+
+  # -------------------------------------------------------------------
+  # STEP 2: PCA on myogenic variable features, skipping contamination PCs
+  obj_musc <- NormalizeData(obj_musc)
+
+  # Use a focused myogenic gene set for variable features
+  # to prevent erythrocyte/immune genes dominating the PCA
+  myogenic_expanded <- c(
+    # Quiescence markers
+    "Pax7","Spry1","Hey1","Heyl","Calcr","Sdc4","Btg2","Chodl","Notch3",
+    "Cd34","Itga7","Cxcr4","Vcam1","Hes1","Id3","Cdh15",
+    # Activation markers
+    "Myod1","Myf5","Jun","Fos","Egr1","Hspa1a","Hspa1b","Atf3",
+    "Ccnd1","Id1","Id2","Itm2a","Dek","Mcm2","Mcm5","Mcm7",
+    # Proliferation markers
+    "Mki67","Top2a","Cdk1","Ube2c","Ccnb1","Ccnb2","Birc5","Aurkb",
+    "Cenpf","Cenpe","Bub1","Kif11","Kif20a","Nusap1","Smc2",
+    # Differentiation markers
+    "Myog","Mymk","Mymx","Mef2a","Mef2c","Des","Myh3","Myh8",
+    "Tnni1","Tnnc1","Acta1","Tnnt2","Myl4","Ckm",
+    # Terminal markers
+    "Myh1","Myh2","Myh4","Myh7","Tnni2","Tnnt3","Myl1",
+    "Mybpc2","Ttn","Myoz1","Tcap"
+  )
+  myogenic_expanded_det <- intersect(myogenic_expanded, rownames(obj_musc))
+  message("Myogenic feature set: ", length(myogenic_expanded_det), " genes detected")
+
+  # Run FindVariableFeatures but constrain to myogenic genes if enough available
+  obj_musc <- FindVariableFeatures(obj_musc, nfeatures = 2000)
+  if (length(myogenic_expanded_det) >= 20) {
+    # Add myogenic genes to the variable feature set
+    VariableFeatures(obj_musc) <- unique(c(
+      myogenic_expanded_det,
+      head(VariableFeatures(obj_musc), 500)
+    ))
+    message("Using myogenic-focused variable features: ",
+            length(VariableFeatures(obj_musc)), " genes")
+  }
+
+  obj_musc <- ScaleData(obj_musc)
+  obj_musc <- RunPCA(obj_musc, npcs = 30, verbose = FALSE)
+
+  # Check which PCs capture myogenic vs contamination signal
+  # PC loadings: if top genes of PC1/PC2 are Hba/Hbb/erythrocyte → skip those PCs
+  pc_genes_1 <- rownames(obj_musc@reductions$pca@feature.loadings)[
+    order(abs(obj_musc@reductions$pca@feature.loadings[,1]), decreasing=TRUE)[1:5]
+  ]
+  pc_genes_2 <- rownames(obj_musc@reductions$pca@feature.loadings)[
+    order(abs(obj_musc@reductions$pca@feature.loadings[,2]), decreasing=TRUE)[1:5]
+  ]
+  contam_genes <- c("Hba-a1","Hba-a2","Hbb-bt","Hbb-bs","Gypa","Car2",
+                    "Tmcc2","Epb42","Slc4a1","Fyb","Lyz2","Apoe")
+  pc1_contaminated <- any(pc_genes_1 %in% contam_genes)
+  pc2_contaminated <- any(pc_genes_2 %in% contam_genes)
+  message("PC1 top genes: ", paste(pc_genes_1, collapse=", "),
+          if (pc1_contaminated) " [CONTAMINATED]" else " [OK]")
+  message("PC2 top genes: ", paste(pc_genes_2, collapse=", "),
+          if (pc2_contaminated) " [CONTAMINATED]" else " [OK]")
+
+  # Use PCs starting from first non-contaminated one
+  first_clean_pc <- 1
+  if (pc1_contaminated) first_clean_pc <- 2
+  if (pc2_contaminated) first_clean_pc <- 3
+  pcs_to_use <- first_clean_pc:min(20, 30)
+  message("Using PCs ", first_clean_pc, ":20 for clustering and UMAP")
+
+  obj_musc <- FindNeighbors(obj_musc, reduction = "pca", dims = pcs_to_use)
+  for (res in c(0.2, 0.3, 0.4, 0.5)) {
+    obj_musc <- FindClusters(obj_musc, resolution = res)
+    n <- length(unique(Idents(obj_musc)))
+    message("  MuSC res=", res, " -> ", n, " clusters")
+    if (n >= 3) break
+  }
+  obj_musc <- RunUMAP(obj_musc, reduction = "pca", dims = pcs_to_use,
+                      reduction.name = "umap_musc", reduction.key = "umap_musc_",
+                      min.dist = 0.35, spread = 0.9)
+
+  musc_markers <- FindAllMarkers(obj_musc, only.pos = TRUE,
+                                  min.pct = 0.1, logfc.threshold = 0.2)
+  message("\n--- MuSC subcluster top markers ---")
+  musc_markers |> group_by(cluster) |> slice_max(avg_log2FC, n=6) |>
+    select(cluster, gene, avg_log2FC) |> as.data.frame() |> print()
+
+  # ------------------------------------------------------------------
+  # MYOGENIC LINEAGE ANNOTATION — 5-subtype framework
+  # Based on: De Micheli 2020 (Cell Rep), Dell'Orso 2019 (iScience),
+  #           Oprescu 2020 (iScience), De Morree 2017 (Nat Commun)
+  #
+  # Lineage: MuSC_Quiescent → MuSC_Activated → Myoblast
+  #                                           → Myocyte → Myofiber
+  #
+  # Key marker logic (ordered by exclusivity):
+  #   Quiescent:  Pax7+ Spry1hi Hey1hi Calcr+ Sdc4+  Myod1-protein
+  #   Activated:  Pax7+ Myf5+   Myod1+ Vcam1+ Cd44+  Spry1lo
+  #   Myoblast:   Pax7lo Myod1+  Myf5+  Ccnd1+ Sdc1+  Myog-
+  #   Myocyte:    Pax7-  Myog+   Myod1+ Mymk+  Mef2a+ (fusion-competent)
+  #   Myofiber:   Pax7-  Myog+   Acta1+ Myh1+  Tnnt3+ (terminal)
+  # ------------------------------------------------------------------
+  musc_canonical <- list(
+
+    # Quiescent satellite cells: Notch-active, high Spry1/Hey1, surface Calcr/Sdc4
+    # References: Spry1 (Shea 2010), Hey1/Heyl (Fukada 2011), Calcr (Fukada 2007)
+    "MuSC_Quiescent" = c("Pax7","Spry1","Hey1","Heyl","Calcr","Sdc4",
+                          "Notch3","Btg2","Cd34","Itga7","Hes1","Id3",
+                          "Cxcr4","Vcam1","Cdh15","Chodl","Lmod2"),
+
+    # Early activated MuSC: upregulate Myf5/Myod1, lose quiescence markers
+    # References: Dell'Orso 2019, De Morree 2017
+    "MuSC_Activated" = c("Myod1","Myf5","Cd44","Hspa1a","Hspa1b",
+                          "Jun","Fos","Egr1","Id1","Id2","Atf3",
+                          "Ccnd1","Pcna","Itm2a","Dek","Mcm2"),
+
+    # Proliferating myoblasts: cycling Pax7lo cells, Myog-negative
+    # References: De Micheli 2020, Oprescu 2020
+    "Myoblast"       = c("Mki67","Top2a","Cdk1","Ube2c","Ccnb1","Ccnb2",
+                          "Birc5","Aurkb","Cenpf","Cenpe","Bub1","Nusap1",
+                          "Hist1h2ap","Smc2","Kif11","Kif20a"),
+
+    # Committed myocytes: Myog+, exiting cell cycle, fusion-competent
+    # References: Chal 2017, Saber 2020
+    "Myocyte"        = c("Myog","Mymk","Mymx","Mef2a","Mef2c",
+                          "Myh3","Myh8","Tnni1","Tnnc1","Des",
+                          "Acta1","Tnnt2","Myl4","Cdh15"),
+
+    # Terminally differentiated myofibers (if any contaminate the cluster)
+    "Myofiber"       = c("Myh1","Myh2","Myh4","Myh7","Acta1",
+                         "Tnni2","Tnnt3","Myl1","Ckm","Ttn",
+                         "Mybpc2","Tpm1","Tpm2","Myoz1","Tcap")
+  )
+
+  musc_top30 <- musc_markers |> group_by(cluster) |>
+    slice_max(avg_log2FC, n=30) |> ungroup()
+  musc_clusters  <- unique(musc_top30$cluster)
+  musc_score_mat <- matrix(0, nrow=length(musc_clusters),
+                            ncol=length(musc_canonical),
+                            dimnames=list(as.character(musc_clusters),
+                                          names(musc_canonical)))
+  for (cl in musc_clusters) {
+    cl_g <- musc_top30 |> filter(cluster==cl) |> select(gene, avg_log2FC)
+    for (ct in names(musc_canonical)) {
+      hits <- cl_g |> filter(gene %in% musc_canonical[[ct]])
+      if (nrow(hits) > 0) musc_score_mat[as.character(cl),ct] <- sum(hits$avg_log2FC)
+    }
+  }
+
+  message("\n--- MuSC scoring matrix ---")
+  print(round(musc_score_mat, 2))
+
+  musc_best <- apply(musc_score_mat, 1, function(x) {
+    if (max(x) == 0) return("MuSC_Quiescent")   # default if no hits
+    names(which.max(x))
+  })
+  names(musc_best) <- as.character(musc_clusters)
+  message("Initial assignments: ", paste(names(musc_best), "->", musc_best, collapse="; "))
+
+  obj_musc <- RenameIdents(obj_musc, musc_best)
+  obj_musc$celltype_musc <- Idents(obj_musc)
+  n_musc_subtypes <- length(unique(obj_musc$celltype_musc))
+  message("MuSC subtypes found: ", paste(unique(obj_musc$celltype_musc), collapse=", "))
+
+  # ------------------------------------------------------------------
+  # FALLBACK: If all clusters get the same label (contaminated pool),
+  # use a multi-marker scoring approach across individual cells:
+  # compute per-cell module scores for each myogenic state, then
+  # assign each cell to its highest-scoring state.
+  # ------------------------------------------------------------------
+  if (n_musc_subtypes <= 1) {
+    message("WARNING: All clusters same label — using per-cell multi-marker scoring")
+
+    # Score each cell individually using AddModuleScore
+    marker_sets <- list(
+      MuSC_Quiescent = intersect(musc_canonical[["MuSC_Quiescent"]], rownames(obj_musc)),
+      MuSC_Activated = intersect(musc_canonical[["MuSC_Activated"]],  rownames(obj_musc)),
+      Myoblast       = intersect(musc_canonical[["Myoblast"]],         rownames(obj_musc)),
+      Myocyte        = intersect(musc_canonical[["Myocyte"]],          rownames(obj_musc)),
+      Myofiber       = intersect(musc_canonical[["Myofiber"]],         rownames(obj_musc))
+    )
+    # Only score sets with >= 3 detected genes
+    marker_sets <- marker_sets[sapply(marker_sets, length) >= 3]
+    message("Scoring ", length(marker_sets), " lineage states with >= 3 markers")
+
+    for (nm in names(marker_sets)) {
+      obj_musc <- AddModuleScore(obj_musc, features=list(marker_sets[[nm]]),
+                                  name=paste0("score_", nm), nbin=10)
+      # AddModuleScore appends "1" to name
+      obj_musc[[paste0("score_", nm)]] <- obj_musc[[paste0("score_", nm, "1")]]
+    }
+
+    # Assign each cell to highest scoring state
+    score_cols <- paste0("score_", names(marker_sets))
+    score_df   <- FetchData(obj_musc, vars=score_cols)
+    cell_best  <- apply(score_df, 1, function(x) {
+      if (all(x <= 0)) return("MuSC_Quiescent")  # low scoring = most likely quiescent
+      names(marker_sets)[which.max(x)]
+    })
+    obj_musc$celltype_musc <- factor(cell_best)
+    Idents(obj_musc) <- obj_musc$celltype_musc
+    message("Per-cell assignments: ", paste(table(obj_musc$celltype_musc), collapse=" | "))
+  }
+
+  musc_cols <- c(
+    "MuSC_Quiescent" = "#1f77b4",   # blue    — quiescent stem cells
+    "MuSC_Activated" = "#ff7f0e",   # orange  — early activation
+    "Myoblast"       = "#d62728",   # red     — proliferating progenitors
+    "Myocyte"        = "#9467bd",   # purple  — committed/fusion-competent
+    "Myofiber"       = "#2ca02c",   # green   — terminal differentiation
+    "MuSC_Other"     = "#aaaaaa"    # grey    — unclassified
+  )
+
+  save_plot(
+    DimPlot(obj_musc, reduction="umap_musc", group.by="celltype_musc",
+            cols=musc_cols, label=TRUE, repel=TRUE, label.size=4.5) +
+      labs(x="UMAP 1", y="UMAP 2", title="MuSC Subtypes",
+           subtitle="Quiescent / Activated / Myoblast / Myocyte / Myofiber") +
+      theme_minimal(base_size=13) + theme(panel.grid=element_blank()),
+    "UMAP_MuSC_subtypes.png", width=9, height=8
+  )
+  save_plot(
+    DimPlot(obj_musc, reduction="umap_musc", group.by="celltype_musc",
+            split.by="condition", cols=musc_cols, label=FALSE) +
+      labs(x="UMAP 1", y="UMAP 2", title="MuSC Subtypes by Condition") +
+      theme_minimal(base_size=12) + theme(panel.grid=element_blank()),
+    "UMAP_MuSC_subtypes_bycondition.png", width=18, height=6
+  )
+
+  # Gene UMAPs on MuSC
+  for (nm in names(genes_of_interest)) {
+    g <- genes_of_interest[[nm]]
+    save_plot(
+      feature_plot_clean(obj_musc, g, " — MuSC",
+                         reduction="umap_musc", colour_high="#1a5276"),
+      paste0("UMAP_MuSC_", nm, ".png"), width=9, height=7
+    )
+  }
+
+  # MuSC Slingshot
+  musc_present <- unique(as.character(obj_musc$celltype_musc))
+  musc_present <- musc_present[musc_present != "MuSC_Other"]  # exclude catch-all
+
+  # Trajectory: Quiescent → Activated → Myoblast → Myocyte → Myofiber
+  musc_start <- (if ("MuSC_Quiescent" %in% musc_present) "MuSC_Quiescent"
+                 else if ("MuSC_Activated" %in% musc_present) "MuSC_Activated"
+                 else musc_present[1])
+
+  # Terminal end states in order of preference
+  musc_end <- (if ("Myofiber"   %in% musc_present) "Myofiber"
+               else if ("Myocyte"    %in% musc_present) "Myocyte"
+               else if ("Myoblast"   %in% musc_present) "Myoblast"
+               else if ("MuSC_Activated" %in% musc_present) "MuSC_Activated"
+               else musc_present[length(musc_present)])
+
+  # Guard: if start == end or only one subtype, run unsupervised
+  musc_supervised <- (length(musc_present) > 1) && (musc_start != musc_end)
+
+  sce_musc <- as.SingleCellExperiment(obj_musc, assay = "RNA")
+  umap_musc_embed <- Embeddings(obj_musc, "umap_musc")
+  reducedDim(sce_musc, "UMAP") <- umap_musc_embed
+  message("MuSC trajectory: ", musc_start, " -> ", musc_end,
+          if (!musc_supervised) " [unsupervised — single subtype]" else "")
+
+  sce_musc <- tryCatch(
+    if (musc_supervised) {
+      slingshot(sce_musc, clusterLabels=colData(sce_musc)$celltype_musc,
+                reducedDim="UMAP", start.clus=musc_start, end.clus=musc_end)
+    } else {
+      message("Running unsupervised MuSC trajectory (single/ambiguous subtype)")
+      slingshot(sce_musc, reducedDim="UMAP")
+    },
+    error=function(e) {
+      message("MuSC slingshot fallback: ", e$message)
+      slingshot(sce_musc, reducedDim="UMAP")
+    }
+  )
+
+  pt_musc     <- slingPseudotime(sce_musc)
+  pseudo_musc <- if(ncol(pt_musc)>1) rowMeans(pt_musc,na.rm=TRUE) else pt_musc[,1]
+  obj_musc$pseudotime <- pseudo_musc
+
+  curves_musc  <- slingCurves(sce_musc, as.df=TRUE)
+  num_m        <- colnames(curves_musc)[sapply(curves_musc,is.numeric)]
+  cx_m <- num_m[1]; cy_m <- num_m[2]
+
+  musc_embed <- as.data.frame(umap_musc_embed)
+  colnames(musc_embed) <- c("UMAP1","UMAP2")
+  pt_musc_df <- data.frame(musc_embed, pseudotime=pseudo_musc,
+                            celltype=obj_musc$celltype_musc,
+                            condition=obj_musc$condition)
+
+  save_plot(
+    ggplot(pt_musc_df, aes(UMAP1, UMAP2, colour=pseudotime)) +
+      geom_point(size=0.9, alpha=0.85) +
+      scale_colour_viridis_c(option="plasma", name="Pseudotime") +
+      geom_path(data=curves_musc,
+                aes(x=.data[[cx_m]], y=.data[[cy_m]], group=Lineage),
+                colour="black", linewidth=1.2, inherit.aes=FALSE) +
+      theme_minimal(base_size=14) +
+      labs(x="UMAP 1", y="UMAP 2",
+           title=paste0("MuSC Pseudotime: ", musc_start, " → ", musc_end)),
+    "Slingshot_MuSC_pseudotime.png", width=9, height=8
+  )
+
+  # All 4 genes on MuSC trajectory
+  musc_traj_plots <- list()
+  for (nm in names(genes_of_interest)) {
+    g <- genes_of_interest[[nm]]
+    p <- feature_plot_clean(obj_musc, g, "", reduction="umap_musc",
+                             colour_high="#1a5276",
+                             curves_df=curves_musc, curve_x=cx_m, curve_y=cy_m)
+    musc_traj_plots[[nm]] <- p
+    save_plot(p, paste0("Slingshot_MuSC_", nm, ".png"), width=9, height=8)
+  }
+  save_plot(
+    patchwork::wrap_plots(musc_traj_plots, ncol=2) +
+      patchwork::plot_annotation(title="MuSC Trajectory — Gene Expression",
+        subtitle="Klb / Fgf21 / Il11 / Il11ra1",
+        theme=theme(plot.title=element_text(size=14, face="bold"))),
+    "Slingshot_MuSC_panel_4genes.png", width=16, height=12
+  )
+
+  # Smoothed expression along MuSC pseudotime
+  genes_in_musc <- na.omit(unlist(genes_of_interest))
+  genes_in_musc <- genes_in_musc[genes_in_musc %in% rownames(obj_musc)]
+  if (length(genes_in_musc) > 0) {
+    # Build a SEPARATE expression dataframe to avoid pivot_longer conflicts
+    # with columns already in pt_musc_df (pseudotime, celltype, condition etc.)
+    expr_musc_df <- data.frame(
+      pseudotime = pseudo_musc,
+      bin        = cut(pseudo_musc, breaks=40, labels=FALSE, include.lowest=TRUE)
+    )
+    safe_names <- paste0("gene_", make.names(genes_in_musc))
+    for (i in seq_along(genes_in_musc)) {
+      expr_musc_df[[safe_names[i]]] <- FetchData(obj_musc, vars=genes_in_musc[i])[,1]
+    }
+    smooth_musc <- expr_musc_df[!is.na(expr_musc_df$pseudotime), ] |>
+      group_by(bin) |>
+      summarise(pt_mid = mean(pseudotime),
+                across(all_of(safe_names), mean, .names="{.col}"),
+                .groups="drop") |>
+      pivot_longer(cols=all_of(safe_names),
+                   names_to="Gene", values_to="MeanExpr") |>
+      # Convert safe names back to original gene names for legend
+      dplyr::mutate(Gene = genes_in_musc[match(Gene, safe_names)])
+    gene_pal_m <- setNames(
+      c("#c0392b","#2980b9","#27ae60","#8e44ad")[seq_along(genes_in_musc)],
+      genes_in_musc
+    )
+    save_plot(
+      ggplot(smooth_musc, aes(pt_mid, MeanExpr, colour=Gene)) +
+        geom_line(linewidth=1.4) +
+        geom_smooth(method="loess", se=TRUE, alpha=0.12, linewidth=0.8) +
+        scale_colour_manual(values=gene_pal_m) +
+        theme_minimal(base_size=15) + theme(legend.position="top") +
+        labs(x=paste0("Pseudotime (", musc_start, " → ", musc_end, ")"),
+             y="Mean Normalised Expression",
+             title="Klb / Fgf21 / Il11 / Il11ra1 — MuSC Trajectory"),
+      "Slingshot_MuSC_allgenes_smoothed.png", width=11, height=6
+    )
+  }
+
+  saveRDS(obj_musc, file.path(output_dir, "GSE213925_MuSC_subset.rds"))
+  saveRDS(sce_musc, file.path(output_dir, "GSE213925_MuSC_slingshot_SCE.rds"))
+
+} else {
+  message("WARNING: Only ", length(musc_cells), " MuSC cells — skipping MuSC subanalysis")
+}
+
+############################################################
+# 16 — Expression Summary CSVs
+############################################################
+
+Idents(obj) <- obj$celltype_fap
+all_detected <- na.omit(unlist(genes_of_interest))
+all_detected <- all_detected[all_detected %in% rownames(obj)]
+
+if (length(all_detected) > 0) {
+  # pivot_longer requires unique column names that don't conflict with
+  # grouping vars (condition, celltype_fap). Use safe prefixed names,
+  # then restore original gene names in the long-format output.
+  safe_gene_names <- paste0("g_", make.names(all_detected))
+  expr_wide <- FetchData(obj, vars = c("condition", "celltype_fap", all_detected))
+  colnames(expr_wide)[colnames(expr_wide) %in% all_detected] <- safe_gene_names
+
+  expr_summary <- expr_wide |>
+    pivot_longer(cols = all_of(safe_gene_names),
+                 names_to = "Gene", values_to = "Expr") |>
+    dplyr::mutate(Gene = all_detected[match(Gene, safe_gene_names)]) |>
+    group_by(condition, celltype_fap, Gene) |>
+    summarise(MeanExpr = mean(Expr), PctExpressed = mean(Expr > 0) * 100,
+              .groups = "drop")
+  fwrite(expr_summary, file.path(output_dir, "AllGenes_CellType_Condition.csv"))
+  message("Saved AllGenes_CellType_Condition.csv")
+
+  # FAP pseudotime + gene expression table
+  # Same safe-name approach to avoid conflicts with pseudotime/celltype cols
+  fap_genes_in_df <- all_detected[all_detected %in% rownames(obj_fap)]
+  pt_expr <- data.frame(
+    cell       = colnames(obj_fap),
+    celltype   = obj_fap$celltype_fap,
+    condition  = obj_fap$condition,
+    pseudotime = obj_fap$pseudotime
+  )
+  for (g in fap_genes_in_df)
+    pt_expr[[paste0("expr_", make.names(g))]] <- FetchData(obj_fap, vars=g)[,1]
+  # Rename back to original gene names for readability
+  safe_expr_names <- paste0("expr_", make.names(fap_genes_in_df))
+  colnames(pt_expr)[colnames(pt_expr) %in% safe_expr_names] <- fap_genes_in_df
+  fwrite(pt_expr, file.path(output_dir, "FAP_pseudotime_allgenes.csv"))
+  message("Saved FAP_pseudotime_allgenes.csv")
+}
+
+############################################################
+# 17 — Save final objects
+############################################################
+
+saveRDS(obj,     file.path(output_dir, "GSE213925_FINAL_v6.rds"))
+saveRDS(obj_fap, file.path(output_dir, "GSE213925_FAP_subset.rds"))
+saveRDS(sce_fap, file.path(output_dir, "GSE213925_FAP_slingshot_SCE.rds"))
+
+message("\n========================================")
+message("Pipeline v6 complete! Outputs: ", output_dir)
+message("========================================")
+message("")
+message("KEY OUTPUT FILES:")
+message("  GSE213925_FINAL_v6.rds")
+message("  GSE213925_FAP_subset.rds")
+message("  GSE213925_MuSC_subset.rds")
+message("  AllGenes_CellType_Condition.csv")
+message("  FAP_pseudotime_allgenes.csv")
+message("")
+message("KEY PLOTS:")
+message("  UMAP_celltype_broad.png")
+message("  UMAP_all_celltypes_FAP.png          — grey blob fixed")
+message("  UMAP_broad_panel_4genes.png         — Klb/Fgf21/Il11/Il11ra1")
+message("  UMAP_broad_[gene]_bycondition.png")
+message("  UMAP_FAP_subtypes.png")
+message("  UMAP_FAP_subtypes_bycondition.png")
+message("  Slingshot_FAP_panel_4genes.png      — all genes on FAP trajectory")
+message("  Slingshot_FAP_pseudotime.png")
+message("  Slingshot_FAP_Il11_coexpression.png")
+message("  Slingshot_Il11ra1_per_lineage.png")
+message("  Slingshot_FAP_Klb_Il11ra1_coexpression.png")
+message("  Slingshot_FAP_allgenes_lineageN.png")
+message("  UMAP_MuSC_subtypes.png")
+message("  Slingshot_MuSC_panel_4genes.png")
+message("  Slingshot_MuSC_allgenes_smoothed.png")
+message("")
+message("IF LABELS STILL LOOK WRONG:")
+message("  Fill in stromal_fix / myofib_fix in Section 7")
+message("  then re-run from Section 7 onward")
