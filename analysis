@@ -249,8 +249,8 @@ message("========================================")
 all_markers |>
   group_by(cluster) |>
   slice_max(avg_log2FC, n = 8) |>
-  select(cluster, gene, avg_log2FC, pct.1, pct.2) |>
-  arrange(cluster, desc(avg_log2FC)) |>
+  dplyr::select(cluster, gene, avg_log2FC, pct.1, pct.2) |>
+  dplyr::arrange(cluster, dplyr::desc(avg_log2FC)) |>
   as.data.frame() |> print()
 
 ############################################################
@@ -317,7 +317,7 @@ score_mat <- matrix(0, nrow = length(clusters), ncol = length(canonical),
                     dimnames = list(as.character(clusters), names(canonical)))
 
 for (cl in clusters) {
-  cl_genes <- top50 |> filter(cluster == cl) |> select(gene, avg_log2FC)
+  cl_genes <- top50 |> dplyr::filter(cluster == cl) |> dplyr::select(gene, avg_log2FC)
   for (ct in names(canonical)) {
     hits    <- cl_genes |> filter(gene %in% canonical[[ct]])
     pen     <- cl_genes |> filter(gene %in% penalise_genes)
@@ -695,7 +695,7 @@ fap_markers <- FindAllMarkers(obj_fap, only.pos = TRUE, min.pct = 0.1,
 fwrite(fap_markers, file.path(output_dir, "FAP_subcluster_markers.csv"))
 message("\n--- FAP subcluster top markers ---")
 fap_markers |> group_by(cluster) |> slice_max(avg_log2FC, n=6) |>
-  select(cluster, gene, avg_log2FC, pct.1) |> as.data.frame() |> print()
+  dplyr::select(cluster, gene, avg_log2FC, pct.1) |> as.data.frame() |> print()
 
 # 4-subtype canonical framework (literature-based)
 fap_canonical <- list(
@@ -727,7 +727,7 @@ fap_clusters  <- unique(fap_top50$cluster)
 fap_score_mat <- matrix(0, nrow=length(fap_clusters), ncol=length(fap_canonical),
                         dimnames=list(as.character(fap_clusters), names(fap_canonical)))
 for (cl in fap_clusters) {
-  cl_g <- fap_top50 |> filter(cluster==cl) |> select(gene, avg_log2FC)
+  cl_g <- fap_top50 |> dplyr::filter(cluster==cl) |> dplyr::select(gene, avg_log2FC)
   for (ct in names(fap_canonical)) {
     hits <- cl_g |> filter(gene %in% fap_canonical[[ct]])
     if (nrow(hits) > 0) fap_score_mat[as.character(cl),ct] <- sum(hits$avg_log2FC)
@@ -1364,7 +1364,7 @@ if (length(musc_cells) >= 100) {
                                   min.pct = 0.1, logfc.threshold = 0.2)
   message("\n--- MuSC subcluster top markers ---")
   musc_markers |> group_by(cluster) |> slice_max(avg_log2FC, n=6) |>
-    select(cluster, gene, avg_log2FC) |> as.data.frame() |> print()
+    dplyr::select(cluster, gene, avg_log2FC) |> as.data.frame() |> print()
 
   # ------------------------------------------------------------------
   # MYOGENIC LINEAGE ANNOTATION — 5-subtype framework
@@ -1421,7 +1421,7 @@ if (length(musc_cells) >= 100) {
                             dimnames=list(as.character(musc_clusters),
                                           names(musc_canonical)))
   for (cl in musc_clusters) {
-    cl_g <- musc_top30 |> filter(cluster==cl) |> select(gene, avg_log2FC)
+    cl_g <- musc_top30 |> dplyr::filter(cluster==cl) |> dplyr::select(gene, avg_log2FC)
     for (ct in names(musc_canonical)) {
       hits <- cl_g |> filter(gene %in% musc_canonical[[ct]])
       if (nrow(hits) > 0) musc_score_mat[as.character(cl),ct] <- sum(hits$avg_log2FC)
